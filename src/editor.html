@@ -1,0 +1,550 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__NONCE__'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'">
+<style>
+@font-face { font-family: Geist; font-weight: 400; src: url(data:font/ttf;base64,__REGULAR__); }
+@font-face { font-family: Geist; font-weight: 700; src: url(data:font/ttf;base64,__BOLD__); }
+:root { --bg: #16151c; --text: #eeeef2; --dim: #8c8a99; --accent: #8b7cff; --line: rgba(255,255,255,.12); --shadow: rgba(0,0,0,.45); --max: none; --pad: 14px; }
+html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); }
+body { font: 15px/1.6 Geist, -apple-system, BlinkMacSystemFont, sans-serif; -webkit-font-smoothing: antialiased; }
+#wrap { box-sizing: border-box; max-width: var(--max); margin: 0 auto; padding: var(--pad) var(--side, 20px) 28px; }
+#editor { outline: none; overflow-wrap: break-word; caret-color: var(--accent); }
+#editor:empty::before { content: attr(data-placeholder); color: var(--dim); pointer-events: none; }
+#editor a { color: var(--accent); }
+#editor blockquote { margin: 0 0 0 2px; padding-left: 12px; border-left: 2px solid var(--line); color: var(--dim); }
+#editor ul, #editor ol { padding-left: 24px; margin: 4px 0; }
+#editor .sig { color: var(--dim); }
+::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); }
+#source { display: none; outline: none; min-height: 160px; white-space: pre-wrap; overflow-wrap: anywhere; caret-color: var(--accent); font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; tab-size: 2; }
+#source:empty::before { content: attr(data-placeholder); color: var(--dim); pointer-events: none; }
+#sighandle { display: none; align-items: center; gap: 6px; margin-top: 14px; padding: 2px 6px 2px 0; border: 0; border-radius: 6px; background: transparent; color: var(--dim); font: inherit; font-size: 12px; line-height: 16px; cursor: pointer; opacity: .75; }
+#sighandle:hover { opacity: 1; }
+#sighandle .dash { width: 22px; height: 1px; background: var(--line); }
+#sighandle svg { width: 10px; height: 10px; }
+#sighandle .label { display: none; }
+#sighandle.empty .label { display: inline; }
+#signature { display: none; overflow-wrap: break-word; color: var(--dim); cursor: pointer; -webkit-user-select: none; user-select: none; }
+/* A preview of what is sent, in the page's colours: its own could be unreadable here. */
+#signature, #signature * { color: var(--dim) !important; background-color: transparent !important; border-color: var(--line) !important; }
+#signature a { color: var(--accent) !important; text-decoration: none; }
+#signature table { border-collapse: collapse; }
+#signature img { display: none; }
+/* At the size its width and height give it, as it is sent; its own size without them. */
+#signature img.nimbra-picture { display: inline-block; max-width: 100%; max-height: 160px; object-fit: contain; vertical-align: middle; }
+.nimbra-image { display: inline-block; padding: 0 6px; border: 1px solid var(--line) !important; border-radius: 4px; font-size: 11px; line-height: 16px; white-space: nowrap; }
+#more { display: none; margin-top: 12px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--dim); font: inherit; line-height: 18px; cursor: pointer; }
+#quote { display: none; margin-top: 10px; padding-left: 14px; border-left: 2px solid var(--line); color: var(--dim); font-size: 14px; line-height: 22px; white-space: pre-wrap; overflow-wrap: break-word; }
+#quote.open { display: block; }
+#linkbar { position: fixed; display: none; gap: 6px; align-items: center; padding: 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); box-shadow: 0 14px 36px -6px var(--shadow); }
+#linkbar.open { display: flex; }
+#url { width: 280px; border: 0; outline: none; background: transparent; color: var(--text); font: 13px Geist, -apple-system, sans-serif; padding: 4px 6px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="editor" contenteditable="true" spellcheck="true" autocorrect="off" writingsuggestions="false" data-placeholder="__BODY_PLACEHOLDER__"></div>
+  <div id="source" contenteditable="plaintext-only" spellcheck="false" autocorrect="off" autocapitalize="off" writingsuggestions="false" data-placeholder="__SOURCE_PLACEHOLDER__"></div>
+  <button id="sighandle" title="__SIGNATURE_TIP__"><span class="dash"></span><svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3.5 5 6.5 8 3.5"/></svg><span class="label">__SIGNATURE_ADD__</span></button>
+  <div id="signature"></div>
+  <button id="more" title="__QUOTE_TIP__">•••</button>
+  <div id="quote"></div>
+</div>
+<div id="linkbar"><input id="url" placeholder="__LINK_PLACEHOLDER__" autocomplete="off" spellcheck="false"></div>
+<script nonce="__NONCE__">
+(() => {
+  const editor = document.getElementById('editor');
+  const source = document.getElementById('source');
+  const handle = document.getElementById('sighandle');
+  const sig = document.getElementById('signature');
+  const more = document.getElementById('more');
+  const quote = document.getElementById('quote');
+  const bar = document.getElementById('linkbar');
+  const url = document.getElementById('url');
+  let session = 0;
+  // Tab out of the editor (Settings' signature): at the top level Tab goes to the next
+  // control instead of typing a tab.
+  let tabLeaves = false;
+  let saved = null;
+
+  const post = (message) => window.ipc.postMessage(JSON.stringify(message));
+
+  // The app's shortcuts the page runs itself, as the app writes keys ("cmd-shift-f"); the
+  // app sends the ones in effect (Settings › Shortcuts) with every load.
+  let keys = {
+    send: ['cmd-enter', 'ctrl-enter'], save: ['cmd-s', 'ctrl-s'],
+    full: ['cmd-shift-f', 'ctrl-shift-f'], bold: ['cmd-b', 'ctrl-b'],
+    italic: ['cmd-i', 'ctrl-i'], underline: ['cmd-u', 'ctrl-u'], link: ['cmd-k', 'ctrl-k'],
+    plain: ['cmd-shift-v', 'alt-cmd-shift-v', 'ctrl-shift-v'],
+  };
+  const NAMES = {
+    enter: 'enter', backspace: 'backspace', delete: 'delete', tab: 'tab', ' ': 'space',
+    arrowup: 'up', arrowdown: 'down', arrowleft: 'left', arrowright: 'right',
+    home: 'home', end: 'end', pageup: 'pageup', pagedown: 'pagedown',
+  };
+  // The key pressed, as the app names it: a letter or digit by its place on the keyboard
+  // (so ⇧7 is "7", not "&"), anything else by what it types.
+  const pressed = (event) => {
+    const code = event.code || '';
+    if (code.startsWith('Key')) return code.slice(3).toLowerCase();
+    if (code.startsWith('Digit')) return code.slice(5);
+    const key = event.key.toLowerCase();
+    return NAMES[key] || key;
+  };
+  const is = (event, name) => (keys[name] || []).some((spelled) => {
+    const parts = spelled.split('-');
+    let key = parts.pop();
+    if (key === '' && parts[parts.length - 1] === '') { parts.pop(); key = '-'; }
+    const has = (m) => parts.includes(m);
+    return event.metaKey === has('cmd') && event.ctrlKey === has('ctrl')
+      && event.altKey === has('alt') && event.shiftKey === has('shift')
+      && pressed(event) === key;
+  });
+
+  // Only plain formatting survives, whatever is loaded or pasted: no styles, classes,
+  // images, scripts, frames or forms. Links keep http, https and mailto targets only.
+  const KEEP = new Set(['P', 'DIV', 'BR', 'B', 'STRONG', 'I', 'EM', 'U', 'S', 'A', 'UL', 'OL', 'LI',
+    'BLOCKQUOTE', 'H1', 'H2', 'H3', 'PRE', 'CODE']);
+  const DROP = new Set(['SCRIPT', 'STYLE', 'HEAD', 'TITLE', 'META', 'LINK', 'TEMPLATE', 'IFRAME',
+    'OBJECT', 'EMBED', 'SVG', 'MATH', 'NOSCRIPT', 'IMG', 'VIDEO', 'AUDIO', 'CANVAS', 'FORM',
+    'INPUT', 'BUTTON', 'SELECT', 'TEXTAREA']);
+  const safeHref = (href) => {
+    const value = (href || '').trim();
+    return /^(https?:|mailto:)/i.test(value) ? value : null;
+  };
+  function clean(html) {
+    // An inert document: nothing in it runs or loads while it is parsed.
+    const doc = document.implementation.createHTMLDocument('');
+    doc.body.innerHTML = html;
+    const out = document.createDocumentFragment();
+    const walk = (from, into) => {
+      for (const node of Array.from(from.childNodes)) {
+        if (node.nodeType === 3) {
+          into.appendChild(document.createTextNode(node.textContent));
+        } else if (node.nodeType === 1 && !DROP.has(node.tagName)) {
+          const href = node.tagName === 'A' ? safeHref(node.getAttribute('href')) : null;
+          // A link to anywhere else keeps its text but stops being a link.
+          if (KEEP.has(node.tagName) && (node.tagName !== 'A' || href)) {
+            const el = document.createElement(node.tagName);
+            if (href) el.setAttribute('href', href);
+            if (node.tagName === 'DIV' && node.classList.contains('sig')) el.className = 'sig';
+            walk(node, el);
+            into.appendChild(el);
+          } else {
+            walk(node, into);
+          }
+        }
+      }
+    };
+    walk(doc.body, out);
+    return out;
+  }
+
+  const changed = () => post({ t: 'change', s: session, html: editor.innerHTML, text: editor.innerText });
+  const state = () => post({
+    t: 'state',
+    s: session,
+    b: document.queryCommandState('bold'),
+    i: document.queryCommandState('italic'),
+    u: document.queryCommandState('underline'),
+    ul: document.queryCommandState('insertUnorderedList'),
+    ol: document.queryCommandState('insertOrderedList'),
+  });
+
+  // Puts the cursor back where it was before a toolbar button took the focus. A live
+  // selection in the editor is left alone.
+  function restore() {
+    const live = window.getSelection();
+    const inside = live.rangeCount && editor.contains(live.anchorNode);
+    editor.focus();
+    if (saved && !inside) {
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(saved);
+    }
+  }
+
+  function atStart() {
+    const selection = window.getSelection();
+    if (!selection.rangeCount || !selection.isCollapsed) return false;
+    const before = document.createRange();
+    before.selectNodeContents(editor);
+    before.setEnd(selection.anchorNode, selection.anchorOffset);
+    return before.toString().length === 0 && !before.cloneContents().querySelector('br, div, p, li');
+  }
+
+  // A key the editor has nothing to do with goes back to the app, which would type it in as
+  // a box (an arrow's private character). These say when an arrow has nowhere to go: the
+  // moving end of the selection is at the very start (or end) of what is written.
+  function atEdge(forward, root = editor) {
+    const selection = window.getSelection();
+    if (!selection.rangeCount || !root.contains(selection.focusNode)) return false;
+    const rest = document.createRange();
+    rest.selectNodeContents(root);
+    if (forward) rest.setStart(selection.focusNode, selection.focusOffset);
+    else rest.setEnd(selection.focusNode, selection.focusOffset);
+    if (rest.toString().length) return false;
+    // Only what is really there counts: a range copies the empty part of the line it ends
+    // in, and one line break after the cursor only holds the last line open.
+    const parts = rest.cloneContents();
+    if (parts.querySelector('img')) return false;
+    const breaks = parts.querySelectorAll('br').length;
+    return breaks === 0 || (forward && breaks === 1);
+  }
+  const BACK = ['ArrowLeft', 'ArrowUp'];
+  const ON = ['ArrowRight', 'ArrowDown'];
+  // On a Mac, Home, End and the Page keys scroll the message and leave the cursor be, as in
+  // Mail and TextEdit (⌘← and ⌘↑ move it). Elsewhere they move the cursor (Ctrl with Home
+  // or End to the message's top or bottom): the web view does that by itself.
+  const MAC = __MAC__;
+  const SCROLL = MAC ? { Home: -Infinity, End: Infinity, PageUp: -0.9, PageDown: 0.9 } : {};
+
+  // Where the link field opens under: the selection, or the cursor's line. A cursor on an
+  // empty line (a new message, before anything is typed) has no box of its own, so the
+  // line it is on stands in, one line tall: the field opens at the top of the message,
+  // not under the whole editor by the signature.
+  function caretLine(selection) {
+    const range = selection.rangeCount && editor.contains(selection.getRangeAt(0).startContainer)
+      ? selection.getRangeAt(0) : null;
+    const rect = range && range.getBoundingClientRect();
+    if (rect && (rect.width || rect.height)) return rect;
+    let line = editor;
+    if (range) {
+      const at = range.startContainer;
+      const child = at.nodeType === 1 ? at.childNodes[range.startOffset] : null;
+      // A line break has no box of its own worth using: the line it holds open does.
+      line = child && child.nodeType === 1 && child.nodeName !== 'BR'
+        ? child : (at.nodeType === 1 ? at : at.parentElement);
+    }
+    const box = line.getBoundingClientRect();
+    const style = getComputedStyle(line);
+    const height = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.5 || 22;
+    const top = box.top + (line === editor ? parseFloat(style.paddingTop) || 0 : 0);
+    return { left: box.left + (line === editor ? parseFloat(style.paddingLeft) || 0 : 0), top, bottom: top + height };
+  }
+
+  // Keeps the cursor a line clear of the bottom (and top) as you type. WebKit scrolls only
+  // once the cursor has left the view, and then centres it, so the page would jump half a
+  // screen every few lines; kept in view, it moves a line at a time instead.
+  function keepCaret() {
+    const selection = window.getSelection();
+    if (!selection.rangeCount || !editor.contains(selection.anchorNode)) return;
+    const rect = caretLine(selection);
+    const room = Math.max(rect.bottom - rect.top, 16);
+    const below = rect.bottom + room - window.innerHeight;
+    if (below > 0) window.scrollBy(0, below);
+    else if (rect.top - room < 0 && window.scrollY > 0) window.scrollBy(0, Math.max(rect.top - room, -window.scrollY));
+  }
+
+  function openLink() {
+    restore();
+    const selection = window.getSelection();
+    const anchor = selection.anchorNode && (selection.anchorNode.nodeType === 1
+      ? selection.anchorNode : selection.anchorNode.parentElement).closest('a');
+    url.value = anchor ? anchor.getAttribute('href') || '' : '';
+    const rect = caretLine(selection);
+    bar.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - 310)) + 'px';
+    bar.style.top = Math.min(rect.bottom + 8, window.innerHeight - 50) + 'px';
+    bar.classList.add('open');
+    url.focus();
+    url.select();
+  }
+
+  function closeLink(apply) {
+    bar.classList.remove('open');
+    if (apply) {
+      let value = url.value.trim();
+      if (value && !/^[a-z]+:/i.test(value)) {
+        value = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value) ? 'mailto:' + value : 'https://' + value;
+      }
+      restore();
+      const href = safeHref(value);
+      if (!value) {
+        document.execCommand('unlink');
+      } else if (href) {
+        if (window.getSelection().isCollapsed) {
+          const a = document.createElement('a');
+          a.setAttribute('href', href);
+          a.textContent = href.replace(/^mailto:/i, '');
+          document.execCommand('insertHTML', false, a.outerHTML);
+        } else {
+          document.execCommand('createLink', false, href);
+        }
+      }
+      changed();
+    } else {
+      restore();
+    }
+  }
+
+  const COMMANDS = new Set(['bold', 'italic', 'underline', 'insertUnorderedList',
+    'insertOrderedList', 'removeFormat', 'outdent', 'indent']);
+
+  // The signature arrives cleaned by the app (`signature::for_display`). It is parsed
+  // inertly all the same, and anything that could run or load is taken out again.
+  function showSignature(html) {
+    const doc = document.implementation.createHTMLDocument('');
+    doc.body.innerHTML = html || '';
+    // Pictures are the app's own downloaded copies, as data: images; any other image
+    // (anything that would load from the internet) is taken out.
+    const PICTURE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+\/=]+$/;
+    for (const node of Array.from(doc.body.querySelectorAll('*'))) {
+      if (node.tagName === 'IMG' && node.classList.contains('nimbra-picture') && PICTURE.test(node.getAttribute('src') || '')) {
+        for (const attr of Array.from(node.attributes)) {
+          if (!['src', 'alt', 'class', 'width', 'height'].includes(attr.name)) node.removeAttribute(attr.name);
+        }
+        continue;
+      }
+      if (DROP.has(node.tagName.toUpperCase())) { node.remove(); continue; }
+      for (const attr of Array.from(node.attributes)) {
+        if (/^on/i.test(attr.name) || (attr.name === 'href' && !safeHref(attr.value))) node.removeAttribute(attr.name);
+      }
+    }
+    sig.replaceChildren(...Array.from(doc.body.childNodes).map((node) => document.importNode(node, true)));
+    const empty = !sig.textContent.trim() && !sig.querySelector('img');
+    sig.style.display = empty ? 'none' : 'block';
+    handle.classList.toggle('empty', empty);
+    // A signature shown is its own handle (a click opens the menu), right under the text.
+    handle.style.display = empty ? 'flex' : 'none';
+  }
+  // Where the menu of signatures goes: under what was clicked.
+  function askSignature(event) {
+    event.preventDefault();
+    const rect = event.currentTarget.getBoundingClientRect();
+    post({ t: 'sig', s: session, x: Math.max(0, rect.left), y: Math.max(0, rect.bottom) });
+  }
+  handle.addEventListener('mousedown', (event) => event.preventDefault());
+  // The space under everything writes at the end of the text, as the text is only as tall
+  // as what is written.
+  document.addEventListener('mousedown', (event) => {
+    if (![document.documentElement, document.body, document.getElementById('wrap')].includes(event.target)) return;
+    const field = editor.style.display === 'none' ? source : editor;
+    event.preventDefault();
+    field.focus();
+    const selection = window.getSelection();
+    selection.selectAllChildren(field);
+    selection.collapseToEnd();
+  });
+  handle.addEventListener('click', askSignature);
+  sig.addEventListener('click', askSignature);
+
+  const sourceChanged = () => post({ t: 'source', s: session, text: source.innerText });
+  source.addEventListener('input', sourceChanged);
+  source.addEventListener('focus', () => post({ t: 'focus', s: session }));
+  source.addEventListener('paste', (event) => {
+    // Pasted as text: the source is what was copied, never what it looks like.
+    event.preventDefault();
+    document.execCommand('insertText', false, event.clipboardData.getData('text/plain'));
+  });
+  source.addEventListener('keydown', (event) => {
+    if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey) {
+      event.preventDefault();
+      document.execCommand('insertText', false, '  ');
+    } else if (!event.ctrlKey && (BACK.includes(event.key) || ON.includes(event.key))
+        && (event.shiftKey || window.getSelection().isCollapsed)
+        && atEdge(ON.includes(event.key), source)) {
+      event.preventDefault();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      post({ t: 'key', k: 'esc' });
+    }
+  });
+
+  window.nimbra = {
+    keys(given) {
+      if (given && typeof given === 'object') keys = given;
+    },
+    tabLeaves(on) {
+      tabLeaves = !!on;
+    },
+    load(id, html, quoted, focus) {
+      session = id;
+      saved = null;
+      bar.classList.remove('open');
+      source.style.display = 'none';
+      editor.style.display = 'block';
+      editor.replaceChildren(clean(html));
+      // Its bar marks it quoted: no "> " before each line (the message sent has none).
+      quote.textContent = (quoted || '').replace(/^> ?/gm, '');
+      quote.classList.remove('open');
+      more.style.display = quoted ? 'inline-block' : 'none';
+      window.scrollTo(0, 0);
+      post({ t: 'loaded', s: session, html: editor.innerHTML, text: editor.innerText });
+      // Drawn once the next frame is: only then does the app show the view, so its blank
+      // first frames never flash over the composer.
+      requestAnimationFrame(() => requestAnimationFrame(() => post({ t: 'painted' })));
+      if (focus) {
+        editor.focus();
+        const range = document.createRange();
+        range.setStart(editor, 0);
+        range.collapse(true);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+    },
+    signature(html) { showSignature(html); },
+    source(id, text) {
+      session = id;
+      saved = null;
+      bar.classList.remove('open');
+      editor.style.display = 'none';
+      more.style.display = 'none';
+      quote.classList.remove('open');
+      handle.style.display = 'none';
+      sig.style.display = 'none';
+      source.style.display = 'block';
+      source.textContent = text || '';
+      window.scrollTo(0, 0);
+      requestAnimationFrame(() => requestAnimationFrame(() => post({ t: 'painted' })));
+    },
+    placeholder(text) { editor.dataset.placeholder = String(text); },
+    theme(vars) {
+      for (const [name, value] of Object.entries(vars)) {
+        if (/^--[a-z]+$/.test(name)) document.documentElement.style.setProperty(name, String(value));
+      }
+    },
+    // The clipboard's text, from the app, pasted without any formatting (⇧⌘V, ⌥⇧⌘V).
+    insertPlain(text) {
+      restore();
+      document.execCommand('insertText', false, String(text));
+      changed();
+      state();
+    },
+    exec(command) {
+      if (command === 'link') return openLink();
+      if (command === 'blockquote') {
+        restore();
+        const inQuote = window.getSelection().anchorNode?.parentElement?.closest('blockquote');
+        document.execCommand('formatBlock', false, inQuote ? 'div' : 'blockquote');
+      } else if (COMMANDS.has(command)) {
+        restore();
+        document.execCommand(command, false, null);
+      }
+      changed();
+      state();
+    },
+    focus() {
+      if (source.style.display === 'block') source.focus();
+      else restore();
+    },
+  };
+
+  editor.addEventListener('input', () => { changed(); state(); });
+  editor.addEventListener('focus', () => post({ t: 'focus', s: session }));
+  document.addEventListener('selectionchange', () => {
+    const selection = window.getSelection();
+    if (selection.rangeCount && editor.contains(selection.anchorNode)) {
+      saved = selection.getRangeAt(0).cloneRange();
+      state();
+    }
+  });
+  more.addEventListener('click', () => quote.classList.toggle('open'));
+
+  editor.addEventListener('input', keepCaret);
+  editor.addEventListener('paste', (event) => {
+    event.preventDefault();
+    const html = event.clipboardData.getData('text/html');
+    if (html) {
+      const box = document.createElement('div');
+      box.appendChild(clean(html));
+      document.execCommand('insertHTML', false, box.innerHTML);
+    } else {
+      document.execCommand('insertText', false, event.clipboardData.getData('text/plain'));
+    }
+  });
+  // Dropped text or markup goes through the same filter as a paste.
+  editor.addEventListener('drop', (event) => {
+    const html = event.dataTransfer && event.dataTransfer.getData('text/html');
+    if (html) {
+      event.preventDefault();
+      const box = document.createElement('div');
+      box.appendChild(clean(html));
+      document.execCommand('insertHTML', false, box.innerHTML);
+    }
+  });
+
+  editor.addEventListener('keydown', (event) => {
+    const mod = event.metaKey || event.ctrlKey;
+    const key = event.key.toLowerCase();
+    const run = (command) => { event.preventDefault(); window.nimbra.exec(command); };
+    // Paste without formatting: ⇧⌘V, as on the web, and ⌥⇧⌘V, the Mac's Paste and Match
+    // Style, unless Settings › Shortcuts says otherwise. The page cannot read the clipboard
+    // by itself, so it asks the app for the text.
+    if (is(event, 'plain')) {
+      event.preventDefault();
+      post({ t: 'key', k: 'plain' });
+    }
+    // The app's own shortcuts, while typing here.
+    else if (is(event, 'send')) { event.preventDefault(); post({ t: 'key', k: 'send' }); }
+    else if (is(event, 'later')) { event.preventDefault(); post({ t: 'key', k: 'later' }); }
+    else if (is(event, 'save')) { event.preventDefault(); post({ t: 'key', k: 'save' }); }
+    else if (is(event, 'attach')) { event.preventDefault(); post({ t: 'key', k: 'attach' }); }
+    else if (is(event, 'full')) { event.preventDefault(); post({ t: 'key', k: 'full' }); }
+    else if (is(event, 'bold')) run('bold');
+    else if (is(event, 'italic')) run('italic');
+    else if (is(event, 'underline')) run('underline');
+    else if (is(event, 'link')) run('link');
+    else if (mod && event.shiftKey && key === '7') run('insertOrderedList');
+    else if (mod && event.shiftKey && key === '8') run('insertUnorderedList');
+    else if (mod && key === 'z') {
+      event.preventDefault();
+      document.execCommand(event.shiftKey ? 'redo' : 'undo');
+      changed();
+    } else if (event.key === 'Tab') {
+      event.preventDefault();
+      // In a list Tab nests the item and Shift-Tab takes a nested one back out. Anywhere
+      // else (a top-level item too) Shift-Tab goes back to the Subject field.
+      const list = document.queryCommandState('insertUnorderedList') || document.queryCommandState('insertOrderedList');
+      const at = window.getSelection().anchorNode;
+      // WebKit nests a list in its parent list (or in an item): either way, a list in a list.
+      const inner = at && (at.nodeType === 1 ? at : at.parentElement)?.closest('ul, ol');
+      const nested = !!inner?.parentElement?.closest('ul, ol');
+      if (list && (!event.shiftKey || nested)) {
+        document.execCommand(event.shiftKey ? 'outdent' : 'indent');
+        changed();
+      } else if (event.shiftKey) {
+        post({ t: 'key', k: 'up' });
+      } else if (tabLeaves) {
+        post({ t: 'key', k: 'down' });
+      } else {
+        document.execCommand('insertText', false, '\t');
+      }
+    } else if (event.key === 'ArrowUp' && !mod && !event.shiftKey && atStart()) {
+      event.preventDefault();
+      post({ t: 'key', k: 'up' });
+    } else if (!event.ctrlKey && (BACK.includes(event.key) || ON.includes(event.key))
+        && (event.shiftKey || window.getSelection().isCollapsed)
+        && atEdge(ON.includes(event.key))) {
+      // Nowhere to go: kept here, so it is not handed back.
+      event.preventDefault();
+    } else if (!event.ctrlKey && event.key in SCROLL) {
+      // On a Mac these scroll; the page does it, so they are never handed back either.
+      event.preventDefault();
+      const page = document.scrollingElement;
+      const by = SCROLL[event.key];
+      if (Math.abs(by) === Infinity) page.scrollTo({ top: by > 0 ? page.scrollHeight : 0 });
+      else page.scrollBy({ top: by * window.innerHeight });
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      post({ t: 'key', k: 'esc' });
+    }
+  });
+
+  url.addEventListener('keydown', (event) => {
+    const end = url.value.length;
+    const back = BACK.includes(event.key) || event.key === 'Home' || event.key === 'PageUp';
+    const on = ON.includes(event.key) || event.key === 'End' || event.key === 'PageDown';
+    if (!event.ctrlKey && back && url.selectionStart === 0 && (event.shiftKey || url.selectionEnd === 0)) event.preventDefault();
+    else if (!event.ctrlKey && on && url.selectionEnd === end && (event.shiftKey || url.selectionStart === end)) event.preventDefault();
+    else if (event.key === 'Enter') { event.preventDefault(); closeLink(true); }
+    else if (event.key === 'Escape') { event.preventDefault(); closeLink(false); }
+  });
+  url.addEventListener('blur', () => { if (bar.classList.contains('open')) bar.classList.remove('open'); });
+
+  post({ t: 'ready' });
+})();
+</script>
+</body>
+</html>

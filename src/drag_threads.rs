@@ -1,0 +1,345 @@
+//! Conversations dragged from the list onto the sidebar: the inbox (one account's, every
+//! account's, or an account's row) brings them back, Done archives, Trash and Spam move them
+//! there, Starred stars them, Snoozed opens the snooze picker, and a label moves them there
+//! (Move to). What they do is what the same keys and buttons do, with the same Undo.
+
+use super::*;
+
+/// The list's rows, as `glide::measure` keeps their sizes.
+pub(super) const ROWS: &str = "thread-rows";
+
+/// The small card a dragged row turns into over the sidebar: about as big as its rows.
+const SMALL: (f32, f32) = (200., 30.);
+
+/// Conversations on their way to the sidebar, and the card that follows the pointer: the
+/// row picked up, as it looks, turning into a small card over the sidebar (and back).
+#[derive(Clone)]
+pub(super) struct DraggedThreads {
+    /// Found again by their threads at the drop: rows may have moved meanwhile.
+    pub(super) threads: Vec<ThreadKey>,
+    pub(super) title: String,
+    pub(super) dark: bool,
+    /// The row picked up, drawn again for its card.
+    pub(super) look: RowLook,
+}
+
+/// What a dragged row's card shows of it: taken as it was picked up.
+#[derive(Clone)]
+pub(super) struct RowLook {
+    face: (super::pictures::Shown, Tone, String),
+    sender: SharedString,
+    subject: SharedString,
+    snippet: SharedString,
+    time: SharedString,
+    text: super::list::RowText,
+    size: Option<gpui::Size<gpui::Pixels>>,
+}
+
+impl crate::glide::Card for DraggedThreads {
+    fn card(
+        &self,
+        pose: crate::glide::Pose,
+        _: gpui::Point<gpui::Pixels>,
+        size: Option<gpui::Size<gpui::Pixels>>,
+    ) -> AnyElement {
+        use crate::glide::blend;
+        let t = Theme::of(self.dark);
+        let look = &self.look;
+        let (m, s, lift) = (pose.morph.clamp(0., 1.), pose.scale, pose.lift);
+        let text = look.text;
+        let (w, h) = size
+            .or(look.size)
+            .map(|z| {
+                (
+                    crate::ui::from_screen(z.width),
+                    crate::ui::from_screen(z.height),
+                )
+            })
+            .unwrap_or((360., text.height()));
+        let at = |row: f32, small: f32| dp(blend(row, small, m) * s);
+        // The row's words go in the first half of the turn, the card's come in the second.
+        let row_words = (1. - 2. * m).clamp(0., 1.);
+        let card_words = (2. * m - 1.).clamp(0., 1.);
+        let count = self.threads.len();
+        // Cut by characters, with an ellipsis, as the list's rows are (GPUI adds none to text
+        // whose width is not fixed): at the card's width this frame, so the ellipsis moves in
+        // as the card narrows. `room` is the text's width at the row's text size.
+        let room = blend(w, SMALL.0, m)
+            - 2. * blend(ROW_PAD, 8., m)
+            - blend(text.avatar, 18., m)
+            - blend(ROW_PAD, 8., m);
+        let fit = |width: f32, char_w: f32| (width.max(0.) / char_w) as usize;
+        let row_chars = fit(room, text.char_w());
+        // The time keeps its room (as wide as "Yesterday" in the mono face) and a gap.
+        let sender = short(&look.sender, row_chars.saturating_sub(12).max(4));
+        let subject = short(&look.subject, row_chars.max(4));
+        let snippet_max = row_chars.saturating_sub(subject.chars().count() + 1);
+        let snippet = if snippet_max >= 8 {
+            short(&look.snippet, snippet_max)
+        } else {
+            SharedString::default()
+        };
+        let title = if count > 1 {
+            t!("count-conversations", n = count)
+        } else {
+            short(&self.title, fit(room, 7.4).max(4))
+        };
+        // Cut with an ellipsis, as the row's own text is.
+        let one_line = |d: Div| d.min_w(dp(0.)).truncate();
+        let row = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(dp(LINE_GAP * s))
+            .opacity(row_words)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(dp(8. * s))
+                    .child(
+                        one_line(div().flex_1())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(sender),
+                    )
+                    .child(mono(look.time.clone(), t.text3)),
+            )
+            .child(
+                // The subject keeps its length while it fits; the start of the email has
+                // what it leaves.
+                div()
+                    .flex()
+                    .min_w(dp(0.))
+                    .gap(dp(6. * s))
+                    .child(
+                        one_line(div())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text2)
+                            .child(subject),
+                    )
+                    .child(one_line(div().flex_1()).text_color(t.text3).child(snippet)),
+            );
+        let small = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .opacity(card_words)
+            .child(one_line(div()).child(title));
+        let (shown, tone, initials) = look.face.clone();
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .w(at(w, SMALL.0))
+            .h(at(h, SMALL.1))
+            .px(at(ROW_PAD, 8.))
+            .gap(at(ROW_PAD, 8.))
+            .rounded(at(12., 10.))
+            .bg(t.raised.opacity(lift))
+            .shadow(vec![shadow(
+                t.shadow.opacity(lift),
+                10. * lift * s,
+                28. * lift * s,
+                -6. * lift * s,
+            )])
+            .font_family(crate::theme::SANS)
+            .text_size(at(text.size, 13.))
+            .line_height(at(text.line, 18.))
+            .text_color(t.text)
+            .cursor(gpui::CursorStyle::ClosedHand)
+            // Settling back into its row, the row shows through as the card goes.
+            .opacity(lift.max(0.).sqrt())
+            .child(div().flex_none().child(super::pictures::face_of(
+                shown,
+                tone,
+                &initials,
+                blend(text.avatar, 18., m) * s,
+            )))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .h_full()
+                    .min_w(dp(0.))
+                    .child(row)
+                    .child(small),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(at(12., 10.))
+                    .border_1()
+                    .border_color(t.border_strong.opacity(lift)),
+            )
+            .into_any_element()
+    }
+
+    /// It keeps its size: over the sidebar it turns into a small card instead.
+    fn scales(&self) -> bool {
+        false
+    }
+
+    fn morphs(&self) -> bool {
+        true
+    }
+
+    /// Where it was picked up; as it turns into the small card it shrinks toward the
+    /// pointer, until the pointer holds it by its start (its picture), so it runs into the
+    /// window from there rather than off its edge. A card narrower than its row (no split)
+    /// is held at most its padding from its end.
+    fn anchor(&self, grab: gpui::Point<gpui::Pixels>, morph: f32) -> gpui::Point<gpui::Pixels> {
+        let grab = match self.look.size {
+            Some(size) => gpui::point(
+                grab.x.min(size.width - crate::ui::to_screen(ROW_PAD)),
+                grab.y,
+            ),
+            None => grab,
+        };
+        let start = gpui::point(
+            grab.x.min(crate::ui::to_screen(20.)),
+            crate::ui::to_screen(SMALL.1 / 2.),
+        );
+        grab + (start - grab) * morph.clamp(0., 1.)
+    }
+}
+
+/// Whether conversations can be dropped on the sidebar's `view`.
+pub(super) fn accepts(view: View) -> bool {
+    match view.base() {
+        View::Inbox | View::Done | View::Trash | View::Spam | View::Starred | View::Snoozed => true,
+        // A label of the account shown (every account's labels are by name only).
+        View::Label(_) => !view.is_every(),
+        _ => false,
+    }
+}
+
+impl Nimbra {
+    /// What row `i` drags: the picked rows when it is one of them, else itself.
+    pub(super) fn dragged_threads(&self, i: usize, dark: bool) -> Option<DraggedThreads> {
+        let mail = self.mails.get(i)?;
+        let rows = if self.picked.len() >= 2 && self.picked.contains(&i) {
+            self.targets()
+        } else {
+            vec![i]
+        };
+        let threads = rows
+            .iter()
+            .filter_map(|&r| Some(self.thread_key(self.mails.get(r)?)))
+            .collect();
+        // Across the window (no split) a row is as wide as the window: its card is the row
+        // as it is beside the reading pane, so it stays a card under the pointer.
+        let (text, size) = if self.look.no_split {
+            let text = self.row_text_at(false);
+            let size = gpui::size(
+                crate::ui::to_screen(self.list_width),
+                crate::ui::to_screen(text.height()),
+            );
+            (text, Some(size))
+        } else {
+            let key = row_id(mail, self.account_of(mail)) as u64;
+            (self.row_text(), crate::glide::size_of(ROWS, key))
+        };
+        let look = RowLook {
+            face: self.sender_face(mail, self.in_drafts()),
+            sender: mail.shown_sender(self.in_drafts()),
+            subject: mail.shown_subject(),
+            snippet: mail.snippet.clone().into(),
+            time: mail.time.clone(),
+            text,
+            size,
+        };
+        Some(DraggedThreads {
+            threads,
+            title: mail.shown_subject().to_string(),
+            dark,
+            look,
+        })
+    }
+
+    /// Dropped onto the sidebar's `onto` (`account`: onto that account's own row, its inbox).
+    pub(super) fn drop_threads(
+        &mut self,
+        dragged: &DraggedThreads,
+        onto: View,
+        account: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_scheduled() {
+            return;
+        }
+        let rows: Vec<usize> = dragged
+            .threads
+            .iter()
+            .filter_map(|(key, owner)| self.row_of(key, owner))
+            .filter(|i| self.visible().contains(i))
+            .collect();
+        if rows.is_empty() {
+            self.list_changed(cx);
+            return;
+        }
+        // An account's row takes only its own conversations.
+        if let Some(account) = account
+            && rows
+                .iter()
+                .any(|&i| self.account_of(&self.mails[i]) != account)
+        {
+            self.notice = Some(t!("list-drag-other-account"));
+            cx.notify();
+            return;
+        }
+        // The dragged rows are what the action applies to, as if picked.
+        if rows.len() >= 2 {
+            self.picked = rows.iter().copied().collect();
+            self.pick_end = rows.last().copied();
+        } else {
+            self.picked.clear();
+            if self.selected != rows[0] {
+                self.selected = rows[0];
+                self.load_selected(cx);
+            }
+        }
+        let here = self.mailbox.base();
+        match onto.base() {
+            View::Inbox => {
+                if inbox_like(here) {
+                    self.notice = Some(t!("list-drag-already-in-inbox"));
+                    cx.notify();
+                } else {
+                    self.move_to_inbox(cx);
+                }
+            }
+            View::Done => {
+                if here == View::Done {
+                    return;
+                }
+                self.mark_done(cx);
+            }
+            View::Trash if here != View::Trash => self.trash(cx),
+            View::Spam if here != View::Spam => self.remove_selected(mail::Change::Spam, cx),
+            View::Starred => {
+                for i in self.targets() {
+                    if !self.mails[i].starred {
+                        self.mails[i].starred = true;
+                        self.sync(i, mail::Change::Star, false, cx);
+                    }
+                }
+                cx.notify();
+            }
+            View::Snoozed => {
+                self.leave_sidebar(cx);
+                self.open_snooze(None, window, cx);
+            }
+            View::Label(index) if !onto.is_every() => {
+                if let Some(id) = self.labels.get(index).map(|l| l.id.clone()) {
+                    self.move_selected(MoveTarget::Label(id), cx);
+                }
+            }
+            _ => {}
+        }
+    }
+}

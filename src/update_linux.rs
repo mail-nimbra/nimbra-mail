@@ -1,0 +1,541 @@
+//! Updates on Linux. The .deb adds Nimbra's signed APT repository (nimbra.me/apt), and the
+//! .rpm its DNF repository (nimbra.me/rpm), so the system installs new versions; Nimbra only
+//! asks it to. The check reads the same feed as the
+//! Mac's for the newest version, and when there is one the window offers it. Asked to,
+//! PackageKit (what GNOME Software and KDE Discover use) refreshes the package lists and
+//! installs that version from the repository, only if its signature is trusted; the desktop
+//! asks for the administrator's password itself. The new Nimbra is then in /usr/bin, and a
+//! restart opens it. A version Software Updater installed meanwhile is offered the same way.
+//!
+//! The tarball's Nimbra (installed by its install.sh into ~/.local, or run where it was
+//! unpacked) updates itself, as Nimbra does on Windows. It reads its own feed, the Linux
+//! release's `latest-linux-<machine>.json`: the newest version, its tarball for this machine,
+//! the tarball's SHA-256, and Nimbra's Ed25519 signature of that machine, version and
+//! checksum (made in `.github/workflows/linux.yml`, checked with the key in `update.rs`). A
+//! tarball that fails either check is never kept. A checked one is unpacked into
+//! ~/.cache/nimbra/update, and once Nimbra quits its binary takes the old one's place.
+//!
+//! Other copies (Arch's package, which pacman updates, a Flatpak, a build of one's own) are
+//! left to their own way (`bundle`).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, anyhow, bail};
+use zbus::blocking::{Connection, Proxy};
+use zbus::zvariant::OwnedObjectPath;
+
+use super::{
+    Manifest, Progress, Reporter, Stage, UPDATE_KEY, download, newer, report, signed_with, work_dir,
+};
+
+/// Where the .deb and the .rpm install Nimbra.
+const INSTALLED: &str = "/usr/bin/nimbra";
+
+/// PackageKit's names, flags and codes (pk-enum.h).
+const PACKAGEKIT: &str = "org.freedesktop.PackageKit";
+const TRANSACTION: &str = "org.freedesktop.PackageKit.Transaction";
+/// PK_FILTER_ENUM_NONE, as a bitfield.
+const FILTER_NONE: u64 = 1 << 1;
+/// PK_TRANSACTION_FLAG_ENUM_ONLY_TRUSTED, as a bitfield: only signed packages.
+const ONLY_TRUSTED: u64 = 1 << 1;
+/// PK_EXIT_ENUM_SUCCESS.
+const EXIT_SUCCESS: u32 = 1;
+
+/// Where the tarball's feeds are: each release's own, for each machine, from the newest.
+const TARBALL_FEEDS: &str = "https://github.com/nimbra-mail/desktop/releases/latest/download/";
+/// In the update folder: the checked binary, and the file with its version.
+const BINARY: &str = "nimbra";
+const VERSION: &str = "version";
+
+/// How this Nimbra was installed, which says how it updates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Install {
+    /// The .deb's or the .rpm's, in /usr/bin: the system installs its updates.
+    Package,
+    /// The tarball's, in a folder this person can write to: Nimbra replaces it itself.
+    Tarball,
+}
+
+/// How the Nimbra at `exe` was installed, if it updates at all.
+fn install_of(exe: &Path) -> Option<Install> {
+    if exe == Path::new(INSTALLED) {
+        return installed_version().is_some().then_some(Install::Package);
+    }
+    // Copies a system or a sandbox keeps (Arch's package in /usr, a Flatpak, Nix, a Snap)
+    // are theirs to update.
+    let kept = ["/usr", "/app", "/nix", "/snap"]
+        .iter()
+        .any(|folder| exe.starts_with(folder));
+    let sandboxed = std::env::var_os("FLATPAK_ID").is_some();
+    (!kept && !sandboxed && exe.parent().is_some_and(can_write)).then_some(Install::Tarball)
+}
+
+/// Whether this process may write into `folder` (replace a file in it), without writing.
+fn can_write(folder: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid C string that outlives the call.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// The installed Nimbra this process runs from: the .deb's, the .rpm's or the tarball's.
+pub fn bundle() -> Option<PathBuf> {
+    let exe = running_from(&std::env::current_exe().ok()?);
+    let exe = exe.canonicalize().ok()?;
+    install_of(&exe).map(|_| exe)
+}
+
+/// Whether the system installs updates for the Nimbra at `install` (the .deb's, the
+/// .rpm's), rather than Nimbra itself (the tarball's).
+pub(super) fn by_the_system(install: &Path) -> bool {
+    install_of(install) == Some(Install::Package)
+}
+
+/// The feed for the Nimbra at `install`: the build's (the Mac's, read for the newest version
+/// only) for the .deb and the .rpm; the Linux release's own for this machine for the
+/// tarball, which has its download.
+pub(super) fn feed(build: &str, install: &Path) -> String {
+    match install_of(install) {
+        Some(Install::Tarball) => format!(
+            "{TARBALL_FEEDS}latest-linux-{}.json",
+            std::env::consts::ARCH
+        ),
+        _ => build.to_string(),
+    }
+}
+
+/// What the release signs for the tarball: the machine, the version and the tarball's
+/// checksum, so a genuine tarball can't be passed off as another version or machine's.
+fn signed_text(machine: &str, version: &str, sha256: &str) -> String {
+    format!(
+        "nimbra-linux-update\nmachine={machine}\nversion={version}\nsha256={}\n",
+        sha256.to_ascii_lowercase()
+    )
+}
+
+/// Downloads the tarball for this machine into `work`, and keeps its binary only if the
+/// tarball is the one Nimbra released for this version and machine.
+pub(super) fn fetch_and_unpack(
+    agent: &ureq::Agent,
+    manifest: &Manifest,
+    work: &Path,
+    reporter: &Reporter,
+) -> Result<()> {
+    let machine = std::env::consts::ARCH;
+    let version = &manifest.version;
+    let top = format!("nimbra-{version}-linux-{machine}");
+    if !manifest.url.ends_with(&format!("/v{version}/{top}.tar.gz")) {
+        bail!("{}", t!("system-update-error-not-ours"));
+    }
+    let text = signed_text(machine, version, &manifest.sha256);
+    if !signed_with(&UPDATE_KEY, &text, &manifest.signature) {
+        bail!("{}", t!("system-update-error-not-signed"));
+    }
+    let bytes = download(agent, manifest, reporter)?;
+    let tarball = work.join("nimbra.tar.gz");
+    std::fs::write(&tarball, &bytes).with_context(|| t!("system-update-error-saving"))?;
+    // Only its binary, checked above with the rest of the tarball.
+    let unpacked = Command::new("tar")
+        .arg("-xzf")
+        .arg(&tarball)
+        .arg("-C")
+        .arg(work)
+        .args(["--no-same-owner", "--strip-components=2"])
+        .arg(format!("{top}/bin/{BINARY}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .with_context(|| t!("system-update-error-saving"))?;
+    let _ = std::fs::remove_file(&tarball);
+    let binary = work.join(BINARY);
+    if !unpacked.success() || !binary.is_file() {
+        bail!("{}", t!("system-update-error-damaged"));
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+        .with_context(|| t!("system-update-error-saving"))?;
+    // Last, so a half-saved update is never taken for a ready one.
+    std::fs::write(work.join(VERSION), version)
+        .with_context(|| t!("system-update-error-saving"))?;
+    Ok(())
+}
+
+/// The tarball's update waiting in the update folder, if one is and it is newer than this
+/// one. One that is not (it has been put in place) is cleared away.
+fn staged_binary() -> Option<String> {
+    let work = work_dir()?;
+    let version = std::fs::read_to_string(work.join(VERSION)).ok()?;
+    let version = version.trim();
+    if newer(version, env!("CARGO_PKG_VERSION")) && work.join(BINARY).is_file() {
+        return Some(version.to_string());
+    }
+    let _ = std::fs::remove_dir_all(&work);
+    None
+}
+
+/// The file this process was started from. Once an update has replaced it, Linux names the
+/// old one "/usr/bin/nimbra (deleted)": it is still the installed Nimbra.
+fn running_from(exe: &std::path::Path) -> PathBuf {
+    let text = exe.to_string_lossy();
+    PathBuf::from(text.strip_suffix(" (deleted)").unwrap_or(&text))
+}
+
+/// The version that opens with a restart, when it is newer than this one: for the .deb and
+/// the .rpm, the one the system has installed (by Nimbra's update or by Software Updater);
+/// for the tarball, the one waiting in the update folder.
+pub fn staged() -> Option<String> {
+    match install_of(&bundle()?)? {
+        Install::Package => {
+            let version = installed_version()?;
+            newer(&version, env!("CARGO_PKG_VERSION")).then_some(version)
+        }
+        Install::Tarball => staged_binary(),
+    }
+}
+
+/// The installed package's version, from dpkg, or from rpm where there is no dpkg (Fedora,
+/// openSUSE). The .rpm's version is the release's alone (its release number is apart), as
+/// PackageKit names it.
+fn installed_version() -> Option<String> {
+    query(
+        "dpkg-query",
+        &["--show", "--showformat=${Version}", "nimbra"],
+    )
+    .or_else(|| query("rpm", &["--query", "--queryformat=%{VERSION}", "nimbra"]))
+}
+
+/// What `program` prints, trimmed, when it succeeds and prints something.
+fn query(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (output.status.success() && !version.is_empty()).then_some(version)
+}
+
+/// Once this process has quit, opens the installed Nimbra again if `relaunch`. For the .deb
+/// and the .rpm the system has already put it in place; the tarball's is put in place here.
+pub fn install_on_quit(relaunch: bool) {
+    let Some(exe) = bundle() else {
+        return;
+    };
+    if install_of(&exe) == Some(Install::Tarball) {
+        replace_on_quit(&exe, relaunch);
+        return;
+    }
+    if !relaunch || staged().is_none() {
+        return;
+    }
+    // The path goes in as an argument, never into the script's text.
+    let script = r#"
+pid="$1"; app="$2"
+while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+exec "$app"
+"#;
+    let _ = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg("nimbra-update")
+        .arg(std::process::id().to_string())
+        .arg(INSTALLED)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// Installs `version` from Nimbra's package source through PackageKit, saying how far it
+/// has got in `reporter`. Blocking: run off the main thread. The desktop asks for the
+/// password; refused, it is an error.
+pub fn install(version: &str, reporter: &Reporter) -> Result<()> {
+    let result = install_reporting(version, reporter);
+    report(reporter, None);
+    result
+}
+
+/// Once this process has quit, puts the waiting binary in the place of the one at `exe`
+/// (a copy beside it, renamed over it, so it is never half there), and opens it if
+/// `relaunch`. Does nothing when no update is waiting.
+fn replace_on_quit(exe: &Path, relaunch: bool) {
+    if staged_binary().is_none() {
+        return;
+    }
+    let Some(new) = work_dir().map(|work| work.join(BINARY)) else {
+        return;
+    };
+    // Paths go in as arguments, never into the script's text.
+    let script = r#"
+pid="$1"; new="$2"; exe="$3"; relaunch="$4"
+while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+if cp "$new" "$exe.new" && chmod 755 "$exe.new" && mv -f "$exe.new" "$exe"; then
+  rm -f "$new"
+else
+  rm -f "$exe.new"
+fi
+[ "$relaunch" = 1 ] && exec "$exe"
+exit 0
+"#;
+    let _ = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg("nimbra-update")
+        .arg(std::process::id().to_string())
+        .arg(&new)
+        .arg(exe)
+        .arg(if relaunch { "1" } else { "0" })
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn install_reporting(version: &str, reporter: &Reporter) -> Result<()> {
+    if !bundle().is_some_and(|exe| by_the_system(&exe)) {
+        bail!("{}", t!("system-update-error-not-deb"));
+    }
+    let progress = |done: u32| {
+        report(
+            reporter,
+            Some(Progress {
+                version: version.to_string(),
+                stage: Stage::Downloading {
+                    done: u64::from(done.min(100)),
+                    total: Some(100),
+                },
+            }),
+        )
+    };
+    progress(0);
+    let bus = Connection::system().with_context(|| t!("system-update-error-reaching-system"))?;
+    // The package lists, so the new version is known.
+    run(&bus, "RefreshCache", &(false,), |_, _| {}, |_| {})?;
+    // The update for Nimbra: the version asked for, from the package source.
+    let mut found = None;
+    run(
+        &bus,
+        "GetUpdates",
+        &(FILTER_NONE,),
+        |_, id| {
+            if update_matches(id, version) {
+                found = Some(id.to_string());
+            }
+        },
+        |_| {},
+    )?;
+    let Some(id) = found else {
+        bail!(
+            "{}",
+            t!("system-update-error-not-in-source", version = version)
+        );
+    };
+    run(
+        &bus,
+        "UpdatePackages",
+        &(ONLY_TRUSTED, vec![id]),
+        |_, _| {},
+        progress,
+    )?;
+    if installed_version().as_deref() != Some(version) {
+        bail!(
+            "{}",
+            t!("system-update-error-not-installed", version = version)
+        );
+    }
+    report(
+        reporter,
+        Some(Progress {
+            version: version.to_string(),
+            stage: Stage::Verifying,
+        }),
+    );
+    Ok(())
+}
+
+/// Whether a PackageKit package id ("name;version;arch;data") is Nimbra at `version`. An
+/// .rpm's id carries its release number too ("0.1.28-1").
+fn update_matches(id: &str, version: &str) -> bool {
+    let mut parts = id.split(';');
+    parts.next() == Some("nimbra")
+        && parts.next().is_some_and(|v| {
+            v == version
+                || v.strip_prefix(version)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .is_some_and(|release| !release.is_empty())
+        })
+}
+
+/// Runs one PackageKit transaction to its end: `method` with `body`, each package it names
+/// to `package` (its info and id), and its percentage to `percent`. Allowed to ask for the
+/// password, which the desktop shows.
+fn run<B>(
+    bus: &Connection,
+    method: &str,
+    body: &B,
+    mut package: impl FnMut(u32, &str),
+    percent: impl Fn(u32),
+) -> Result<()>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    let packagekit = Proxy::new(bus, PACKAGEKIT, "/org/freedesktop/PackageKit", PACKAGEKIT)
+        .with_context(|| t!("system-update-error-reaching-packagekit"))?;
+    let path: OwnedObjectPath = packagekit.call("CreateTransaction", &()).map_err(|error| {
+        anyhow!(
+            "{}",
+            t!(
+                "system-update-error-no-packagekit",
+                error = error.to_string()
+            )
+        )
+    })?;
+    let transaction = Proxy::new(bus, PACKAGEKIT, path.into_inner(), TRANSACTION)
+        .with_context(|| t!("system-update-error-reaching-packagekit"))?;
+    let mut hints = vec!["interactive=true".to_string()];
+    if let Ok(locale) = std::env::var("LANG") {
+        hints.push(format!("locale={locale}"));
+    }
+    transaction
+        .call::<_, _, ()>("SetHints", &(hints,))
+        .with_context(|| t!("system-update-error-asking-packagekit"))?;
+    // Listened to before the call, so no signal is missed.
+    let signals = transaction
+        .receive_all_signals()
+        .with_context(|| t!("system-update-error-listening-packagekit"))?;
+    transaction
+        .call::<_, _, ()>(method, body)
+        .with_context(|| t!("system-update-error-asking-packagekit-to", method = method))?;
+    let mut error: Option<String> = None;
+    for message in signals {
+        let header = message.header();
+        let Some(member) = header.member() else {
+            continue;
+        };
+        match member.as_str() {
+            "Package" => {
+                if let Ok((info, id, _)) = message.body().deserialize::<(u32, String, String)>() {
+                    package(info, &id);
+                }
+            }
+            "ItemProgress" => {
+                if let Ok((_, _, done)) = message.body().deserialize::<(String, u32, u32)>()
+                    && done <= 100
+                {
+                    percent(done);
+                }
+            }
+            "ErrorCode" => {
+                if let Ok((_, details)) = message.body().deserialize::<(u32, String)>() {
+                    error = Some(details);
+                }
+            }
+            "Finished" => {
+                let (exit, _) = message
+                    .body()
+                    .deserialize::<(u32, u32)>()
+                    .with_context(|| t!("system-update-error-reading-packagekit"))?;
+                if exit == EXIT_SUCCESS {
+                    return Ok(());
+                }
+                return Err(anyhow!(error.unwrap_or_else(|| {
+                    t!("system-update-error-unfinished").to_string()
+                })));
+            }
+            "Destroy" => break,
+            _ => {}
+        }
+    }
+    Err(anyhow!(error.unwrap_or_else(|| {
+        t!("system-update-error-packagekit-stopped").to_string()
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_binary_is_still_the_installed_one() {
+        let path = |p: &str| running_from(std::path::Path::new(p));
+        assert_eq!(
+            path("/usr/bin/nimbra (deleted)"),
+            PathBuf::from("/usr/bin/nimbra")
+        );
+        assert_eq!(path("/usr/bin/nimbra"), PathBuf::from("/usr/bin/nimbra"));
+    }
+
+    #[test]
+    fn only_nimbra_at_that_version_is_the_update() {
+        assert!(update_matches(
+            "nimbra;0.1.28;arm64;nimbra.me_apt",
+            "0.1.28"
+        ));
+        assert!(update_matches("nimbra;0.1.28;amd64;", "0.1.28"));
+        assert!(!update_matches("nimbra;0.1.27;arm64;", "0.1.28"));
+        assert!(!update_matches("nimbra-tools;0.1.28;arm64;", "0.1.28"));
+        assert!(!update_matches("other;nimbra;0.1.28", "0.1.28"));
+    }
+
+    #[test]
+    fn only_nimbras_signature_for_this_machine_version_and_file_is_taken() {
+        use base64::Engine as _;
+        use ed25519_dalek::{Signer as _, SigningKey};
+        const SHA: &str = "d0d8030a50fa031a48be09b83a7d431be96e9d6581c54e85a04cc4da604fc81a";
+        let ours = SigningKey::from_bytes(&[7; 32]);
+        let public = ours.verifying_key().to_bytes();
+        let sign = |key: &SigningKey, machine, version| {
+            let signature = key.sign(signed_text(machine, version, SHA).as_bytes());
+            base64::engine::general_purpose::STANDARD.encode(signature.to_bytes())
+        };
+        let good = sign(&ours, "x86_64", "0.1.60");
+        let check = |machine, version, signature: &str| {
+            signed_with(&public, &signed_text(machine, version, SHA), signature)
+        };
+        assert!(check("x86_64", "0.1.60", &good));
+        // Another machine's tarball, another version, someone else's key.
+        assert!(!check("aarch64", "0.1.60", &good));
+        assert!(!check("x86_64", "0.1.61", &good));
+        let theirs = SigningKey::from_bytes(&[9; 32]);
+        assert!(!check(
+            "x86_64",
+            "0.1.60",
+            &sign(&theirs, "x86_64", "0.1.60")
+        ));
+        // A Windows signature for the same version and checksum is not a Linux one.
+        let windows = format!("nimbra-windows-update\nversion=0.1.60\nsha256={SHA}\n");
+        let windows = base64::engine::general_purpose::STANDARD
+            .encode(ours.sign(windows.as_bytes()).to_bytes());
+        assert!(!check("x86_64", "0.1.60", &windows));
+    }
+
+    #[test]
+    fn copies_a_system_keeps_are_not_replaced() {
+        for path in [
+            "/usr/local/bin/nimbra",
+            "/app/bin/nimbra",
+            "/nix/store/abc-nimbra/bin/nimbra",
+            "/snap/nimbra/1/bin/nimbra",
+        ] {
+            assert_eq!(install_of(Path::new(path)), None, "{path}");
+        }
+        // Where its tarball is unpacked, in a folder this process can write to.
+        let folder = std::env::temp_dir().join(format!("nimbra-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(install_of(&folder.join("nimbra")), Some(Install::Tarball));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn an_rpm_update_names_its_release_too() {
+        assert!(update_matches("nimbra;0.1.28-1;x86_64;nimbra", "0.1.28"));
+        assert!(!update_matches("nimbra;0.1.28-;x86_64;nimbra", "0.1.28"));
+        assert!(!update_matches("nimbra;0.1.2-1;x86_64;nimbra", "0.1.28"));
+        assert!(!update_matches("nimbra;0.1.281-1;x86_64;nimbra", "0.1.28"));
+    }
+}

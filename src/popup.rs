@@ -1,0 +1,650 @@
+//! The small pop-up windows (menus, the Undo and notice pills, the update's card): how they
+//! come and go, and keeping the app's own notices with its window.
+//!
+//! A pop-up is a window of its own, and AppKit animates a window's alpha smoothly: one
+//! fades in, and fades out before it is closed (`remove_popup`). A notice also rises as it
+//! comes and sinks as it goes, by moving its picture in Core Animation, never the window:
+//! moving a window frame by frame does not keep pace with what is drawn in it, and
+//! jitters. The notices at the bottom of the main window are its child
+//! windows at its level, so they move with it and stay behind other apps' windows when
+//! Nimbra is not in front, rather than floating over everything as pop-ups do.
+
+/// Pop-ups never become the main window. GPUI's panel class (`GPUIPanel`, every pop-up:
+/// menus, tooltips, notices) says it can, so a menu that takes the keyboard (↑↓, Return,
+/// Esc) also took the main window's place, and its traffic lights and the rest dimmed as if
+/// another app were in front each time a menu opened. A panel that takes the keys while the
+/// window stays main is how AppKit's own panels behave. Run before the app does.
+pub fn install() {
+    install_platform::run();
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)] // emitted by the objc crate's macros
+mod install_platform {
+    use objc::runtime::{BOOL, Class, Imp, Method, NO, Object, Sel, method_setImplementation};
+    use objc::{sel, sel_impl};
+
+    extern "C" fn never(_: &Object, _: Sel) -> BOOL {
+        NO
+    }
+
+    pub fn run() {
+        let Some(panel) = Class::get("GPUIPanel") else {
+            return;
+        };
+        // GPUI's own answer (yes), on the class itself: never one it inherits, which would be
+        // NSWindow's, for every window (the main one too).
+        let wanted = sel!(canBecomeMainWindow);
+        if !panel.instance_methods().iter().any(|m| m.name() == wanted) {
+            return;
+        }
+        let Some(method) = panel.instance_method(wanted) else {
+            return;
+        };
+        // SAFETY: on the main thread before the app runs and any window exists. The
+        // function has the method's signature, BOOL (id, SEL), and only this class (GPUI's
+        // pop-ups) answers differently; its windows can still take the keyboard.
+        unsafe {
+            let imp = std::mem::transmute::<extern "C" fn(&Object, Sel) -> BOOL, Imp>(never);
+            method_setImplementation(method as *const Method as *mut Method, imp);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod install_platform {
+    pub fn run() {}
+}
+
+/// How long a pop-up takes to go (seconds): it is closed after.
+pub const FADE: f64 = 0.22;
+
+/// How long a pop-up takes to come in (seconds): a little longer, so a notice is seen to
+/// rise and settle.
+#[cfg(target_os = "macos")]
+const ENTER: f64 = 0.34;
+
+/// How far a notice at the bottom of the window rises as it comes in, and sinks as it goes
+/// (points). Within the margin its window keeps around it (28), so it is never cut off.
+#[cfg(target_os = "macos")]
+const RISE: f64 = 20.;
+
+/// Easing curves, as CSS writes them (cubic-bezier control points).
+#[cfg(target_os = "macos")]
+type Curve = [f32; 4];
+/// Quick, then settling gently into place.
+#[cfg(target_os = "macos")]
+const SETTLE: Curve = [0.16, 1., 0.3, 1.];
+/// Slow at first, then away.
+#[cfg(target_os = "macos")]
+const AWAY: Curve = [0.4, 0., 1., 1.];
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)] // emitted by the objc crate's macros
+mod platform {
+    use std::cell::Cell;
+
+    use crate::appkit::{NSRect, ns_window};
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    thread_local! {
+        /// The main window's NSWindow, as last drawn (`note_main`).
+        static MAIN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn note_main(window: &gpui::Window) {
+        if let Some(ns_window) = ns_window(window) {
+            MAIN.with(|main| main.set(ns_window as usize));
+        }
+    }
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_msgSend();
+    }
+
+    /// A CAMediaTimingFunction for `curve`.
+    ///
+    /// # Safety
+    /// Main thread only.
+    unsafe fn timing(curve: super::Curve) -> *mut Object {
+        // `functionWithControlPoints::::` has unnamed parts, which `msg_send!` cannot spell.
+        type Send = unsafe extern "C" fn(
+            *const objc::runtime::Class,
+            objc::runtime::Sel,
+            f32,
+            f32,
+            f32,
+            f32,
+        ) -> *mut Object;
+        unsafe {
+            let send: Send = std::mem::transmute(objc_msgSend as *const ());
+            let select = objc::runtime::Sel::register("functionWithControlPoints::::");
+            let [a, b, c, d] = curve;
+            send(class!(CAMediaTimingFunction), select, a, b, c, d)
+        }
+    }
+
+    /// Runs `animate` (on the window's animator proxy) over `seconds`, along `curve`.
+    ///
+    /// # Safety
+    /// Main thread only, with a live NSWindow.
+    unsafe fn animated(
+        ns_window: *mut Object,
+        seconds: f64,
+        curve: super::Curve,
+        animate: impl FnOnce(*mut Object),
+    ) {
+        unsafe {
+            let _: () = msg_send![class!(NSAnimationContext), beginGrouping];
+            let context: *mut Object = msg_send![class!(NSAnimationContext), currentContext];
+            let _: () = msg_send![context, setDuration: seconds];
+            let timing = timing(curve);
+            if !timing.is_null() {
+                let _: () = msg_send![context, setTimingFunction: timing];
+            }
+            let animator: *mut Object = msg_send![ns_window, animator];
+            animate(animator);
+            let _: () = msg_send![class!(NSAnimationContext), endGrouping];
+        }
+    }
+
+    /// Moves what `ns_window` draws from `from` points above where it is to `to` (negative:
+    /// below), easing, in Core Animation: only the picture moves, not the window or its
+    /// layout, so it keeps pace. With `hold`, it stays at `to` (the window is on its way out).
+    ///
+    /// # Safety
+    /// Main thread only, with a live NSWindow.
+    unsafe fn slide(
+        ns_window: *mut Object,
+        from: f64,
+        to: f64,
+        seconds: f64,
+        curve: super::Curve,
+        hold: bool,
+    ) {
+        unsafe {
+            let view: *mut Object = msg_send![ns_window, contentView];
+            if view.is_null() {
+                return;
+            }
+            let layer: *mut Object = msg_send![view, layer];
+            if layer.is_null() {
+                return;
+            }
+            let path: *mut Object = msg_send![class!(NSString),
+                stringWithUTF8String: c"transform.translation.y".as_ptr()];
+            let animation: *mut Object =
+                msg_send![class!(CABasicAnimation), animationWithKeyPath: path];
+            let from: *mut Object = msg_send![class!(NSNumber), numberWithDouble: from];
+            let to: *mut Object = msg_send![class!(NSNumber), numberWithDouble: to];
+            let _: () = msg_send![animation, setFromValue: from];
+            let _: () = msg_send![animation, setToValue: to];
+            let _: () = msg_send![animation, setDuration: seconds];
+            let timing = timing(curve);
+            if !timing.is_null() {
+                let _: () = msg_send![animation, setTimingFunction: timing];
+            }
+            if hold {
+                let forwards: *mut Object = msg_send![class!(NSString),
+                    stringWithUTF8String: c"forwards".as_ptr()];
+                let _: () = msg_send![animation, setFillMode: forwards];
+                let _: () = msg_send![animation, setRemovedOnCompletion: false];
+            }
+            let key: *mut Object =
+                msg_send![class!(NSString), stringWithUTF8String: c"nimbra.slide".as_ptr()];
+            let _: () = msg_send![layer, addAnimation: animation forKey: key];
+        }
+    }
+
+    /// Keeps a pop-up on the desktop (Space) it opened on, as the window it belongs to.
+    /// GPUI opens pop-ups able to join every Space, so a notice still on screen followed
+    /// a swipe to another desktop, without its window. It may still show over Nimbra in
+    /// full screen.
+    pub fn stay_on_its_desktop(window: &gpui::Window) {
+        // NSWindowCollectionBehaviorManaged | NSWindowCollectionBehaviorFullScreenAuxiliary.
+        const BEHAVIOR: usize = 1 << 2 | 1 << 8;
+        let Some(ns_window) = ns_window(window) else {
+            return;
+        };
+        // SAFETY: main thread, a live NSWindow.
+        unsafe {
+            let _: () = msg_send![ns_window, setCollectionBehavior: BEHAVIOR];
+        }
+    }
+
+    pub fn attach_to_front(window: &gpui::Window) {
+        let Some(ns_window) = ns_window(window) else {
+            return;
+        };
+        // SAFETY: main thread, live NSWindows: the app's key (or main) window and this one.
+        unsafe {
+            // The window in front: the app's key window, else its main one, else (the app not
+            // in front yet, as it starts) Nimbra's main window. Never the pop-up itself, which
+            // is key already when it takes the keyboard.
+            let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+            let key: *mut Object = msg_send![app, keyWindow];
+            let main: *mut Object = msg_send![app, mainWindow];
+            let noted = MAIN.with(Cell::get) as *mut Object;
+            let Some(parent) = [key, main, noted]
+                .into_iter()
+                .find(|w| !w.is_null() && *w != ns_window)
+            else {
+                return;
+            };
+            let level: isize = msg_send![parent, level];
+            let _: () = msg_send![ns_window, setLevel: level];
+            // NSWindowAbove = 1.
+            let _: () = msg_send![parent, addChildWindow: ns_window ordered: 1isize];
+        }
+    }
+
+    pub fn enter(window: &gpui::Window, attach: bool) {
+        enter_on(window, attach, false)
+    }
+
+    /// `enter`, attached to the app's key window (a message window, say) instead of the
+    /// main one: a child window brings its parent forward with it.
+    pub fn enter_over_key(window: &gpui::Window) {
+        enter_on(window, true, true)
+    }
+
+    fn enter_on(window: &gpui::Window, attach: bool, over_key: bool) {
+        let Some(ns_window) = ns_window(window) else {
+            return;
+        };
+        // SAFETY: main thread, a live NSWindow (and the main window's, while it is noted).
+        unsafe {
+            if attach {
+                let key: *mut Object = if over_key {
+                    let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+                    msg_send![app, keyWindow]
+                } else {
+                    std::ptr::null_mut()
+                };
+                let main = MAIN.with(Cell::get) as *mut Object;
+                let parent = if key.is_null() || key == ns_window {
+                    main
+                } else {
+                    key
+                };
+                if !parent.is_null() && parent != ns_window {
+                    let level: isize = msg_send![parent, level];
+                    let _: () = msg_send![ns_window, setLevel: level];
+                    // NSWindowAbove = 1.
+                    let _: () = msg_send![parent, addChildWindow: ns_window ordered: 1isize];
+                }
+            }
+            let _: () = msg_send![ns_window, setAlphaValue: 0f64];
+        }
+        // Its layer is made as it is first drawn: both start then, together.
+        window.on_next_frame(move |window, _| {
+            let Some(ns_window) = crate::appkit::ns_window(window) else {
+                return;
+            };
+            // SAFETY: main thread, live NSWindows (the main window's, while it is noted).
+            unsafe {
+                // A child window brings its parent forward with it. A notice on the main
+                // window while another of Nimbra's windows is in front (Settings, say, where
+                // an account was signed out) leaves that one in front: the main window goes
+                // back behind it, with the notice.
+                if attach && !over_key {
+                    let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+                    let key: *mut Object = msg_send![app, keyWindow];
+                    let main = MAIN.with(Cell::get) as *mut Object;
+                    if !key.is_null() && !main.is_null() && key != main && key != ns_window {
+                        let number: isize = msg_send![key, windowNumber];
+                        // NSWindowBelow = -1.
+                        let _: () = msg_send![main, orderWindow: -1isize relativeTo: number];
+                    }
+                }
+                animated(ns_window, super::ENTER, super::SETTLE, |animator| {
+                    let _: () = msg_send![animator, setAlphaValue: 1f64];
+                });
+                // A notice rises into place from below.
+                if attach {
+                    slide(
+                        ns_window,
+                        -super::RISE,
+                        0.,
+                        super::ENTER,
+                        super::SETTLE,
+                        false,
+                    );
+                }
+            }
+        });
+    }
+
+    pub fn leave(window: &gpui::Window) {
+        let Some(ns_window) = ns_window(window) else {
+            return;
+        };
+        // SAFETY: main thread, a live NSWindow.
+        unsafe {
+            animated(ns_window, super::FADE, super::AWAY, |animator| {
+                let _: () = msg_send![animator, setAlphaValue: 0f64];
+            });
+            // A notice (a child of the main window, `enter`) sinks back the way it came.
+            let parent: *mut Object = msg_send![ns_window, parentWindow];
+            if !parent.is_null() {
+                slide(ns_window, 0., -super::RISE, super::FADE, super::AWAY, true);
+            }
+        }
+    }
+
+    /// The display number (CGDirectDisplayID) of the screen holding `at` (AppKit's
+    /// global coordinates).
+    pub fn screen_number_at(at: (f64, f64)) -> Option<u32> {
+        // SAFETY: class methods and getters on live AppKit objects, on the main thread.
+        unsafe {
+            let screens: *mut Object = msg_send![class!(NSScreen), screens];
+            let count: usize = msg_send![screens, count];
+            for i in 0..count {
+                let screen: *mut Object = msg_send![screens, objectAtIndex: i];
+                let frame: NSRect = msg_send![screen, frame];
+                let inside = at.0 >= frame.origin.x
+                    && at.0 < frame.origin.x + frame.size.width
+                    && at.1 >= frame.origin.y
+                    && at.1 < frame.origin.y + frame.size.height;
+                if !inside {
+                    continue;
+                }
+                return screen_number(screen);
+            }
+            None
+        }
+    }
+
+    /// The display number (CGDirectDisplayID) of the screen AppKit has `window` on now: the
+    /// one its bounds (`Window::bounds`) are measured from.
+    pub fn screen_number_of(window: &gpui::Window) -> Option<u32> {
+        let ns_window = ns_window(window)?;
+        // SAFETY: main thread, a live NSWindow and its screen.
+        unsafe {
+            let screen: *mut Object = msg_send![ns_window, screen];
+            if screen.is_null() {
+                return None;
+            }
+            screen_number(screen)
+        }
+    }
+
+    /// An NSScreen's display number (CGDirectDisplayID).
+    ///
+    /// # Safety
+    /// Main thread only, with a live NSScreen.
+    unsafe fn screen_number(screen: *mut Object) -> Option<u32> {
+        unsafe {
+            let description: *mut Object = msg_send![screen, deviceDescription];
+            let key: *mut Object = msg_send![class!(NSString),
+                stringWithUTF8String: c"NSScreenNumber".as_ptr()];
+            let number: *mut Object = msg_send![description, objectForKey: key];
+            if number.is_null() {
+                return None;
+            }
+            let number: u32 = msg_send![number, unsignedIntValue];
+            Some(number)
+        }
+    }
+
+    /// The part of display `number` (CGDirectDisplayID) windows may use, clear of the menu
+    /// bar and the Dock: (left, top, width, height) from the display's top left, in points.
+    pub fn visible_area(number: u32) -> Option<(f64, f64, f64, f64)> {
+        // SAFETY: class methods and getters on live AppKit objects, on the main thread.
+        unsafe {
+            let screens: *mut Object = msg_send![class!(NSScreen), screens];
+            let count: usize = msg_send![screens, count];
+            for i in 0..count {
+                let screen: *mut Object = msg_send![screens, objectAtIndex: i];
+                let description: *mut Object = msg_send![screen, deviceDescription];
+                let key: *mut Object = msg_send![class!(NSString),
+                    stringWithUTF8String: c"NSScreenNumber".as_ptr()];
+                let value: *mut Object = msg_send![description, objectForKey: key];
+                if value.is_null() {
+                    continue;
+                }
+                let value: u32 = msg_send![value, unsignedIntValue];
+                if value != number {
+                    continue;
+                }
+                let frame: NSRect = msg_send![screen, frame];
+                let visible: NSRect = msg_send![screen, visibleFrame];
+                // AppKit measures from the bottom left; the display's top left is wanted.
+                return Some((
+                    visible.origin.x - frame.origin.x,
+                    (frame.origin.y + frame.size.height) - (visible.origin.y + visible.size.height),
+                    visible.size.width,
+                    visible.size.height,
+                ));
+            }
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    pub fn note_main(_window: &gpui::Window) {}
+    pub fn screen_number_of(_window: &gpui::Window) -> Option<u32> {
+        None
+    }
+    pub fn stay_on_its_desktop(_window: &gpui::Window) {}
+    pub fn attach_to_front(_window: &gpui::Window) {}
+    pub fn enter(_window: &gpui::Window, _attach: bool) {}
+    pub fn enter_over_key(_window: &gpui::Window) {}
+    pub fn leave(_window: &gpui::Window) {}
+    pub fn screen_number_at(_at: (f64, f64)) -> Option<u32> {
+        None
+    }
+    pub fn visible_area(_number: u32) -> Option<(f64, f64, f64, f64)> {
+        None
+    }
+}
+
+/// Notes the main window, which the notices are attached to (`enter`). Called as it draws.
+pub fn note_main(window: &gpui::Window) {
+    platform::note_main(window);
+}
+
+/// A pop-up window coming in: it fades in. With `attach`, it is one of the main window's
+/// notices: it becomes its child window, at its level, and rises into place as it fades.
+pub fn enter(window: &gpui::Window, attach: bool) {
+    platform::enter(window, attach);
+}
+
+/// `enter` for a notice of another window than the main one: attached to the key window.
+pub fn enter_over_key(window: &gpui::Window) {
+    platform::enter_over_key(window);
+}
+
+/// A pop-up window going: it fades out, and a notice sinks as it does (closed `FADE` later,
+/// by `menus::remove_popup`).
+pub fn leave(window: &gpui::Window) {
+    platform::leave(window);
+}
+
+/// Where a window of `size` opens: on the main window's display, centred over the main
+/// window, and kept inside the part of that display windows may use (clear of the menu bar
+/// and the Dock). With no main window, centred on the primary display. Called outside the
+/// main window's own update (from a `defer`), since it reads that window.
+pub fn over_main_window(
+    size: gpui::Size<gpui::Pixels>,
+    cx: &mut gpui::App,
+) -> (Option<gpui::DisplayId>, gpui::Bounds<gpui::Pixels>) {
+    use gpui::{Bounds, point, px};
+    let main = crate::main_window(cx).and_then(|handle| {
+        handle
+            .update(cx, |_, window, cx| {
+                (window.bounds(), window.display(cx).map(|d| d.id()))
+            })
+            .ok()
+    });
+    let Some((main, Some(display))) = main else {
+        return (None, Bounds::centered(None, size, cx));
+    };
+    // The display's usable part, in the display's own coordinates (as a window's are).
+    let whole = cx.find_display(display).map(|d| d.bounds()).unwrap_or(main);
+    let area = u32::try_from(u64::from(display))
+        .ok()
+        .and_then(platform::visible_area)
+        .map(|(x, y, w, h)| {
+            Bounds::new(
+                point(px(x as f32), px(y as f32)),
+                gpui::size(px(w as f32), px(h as f32)),
+            )
+        })
+        .unwrap_or(whole);
+    let centred = Bounds::centered_at(main.center(), size);
+    // Inside the area; one wider or taller than it starts at its top left.
+    let fit = |start: f32, len: f32, lo: f32, room: f32| start.min(lo + room - len).max(lo);
+    let x = fit(
+        f32::from(centred.origin.x),
+        f32::from(size.width),
+        f32::from(area.origin.x),
+        f32::from(area.size.width),
+    );
+    let y = fit(
+        f32::from(centred.origin.y),
+        f32::from(size.height),
+        f32::from(area.origin.y),
+        f32::from(area.size.height),
+    );
+    (Some(display), Bounds::new(point(px(x), px(y)), size))
+}
+
+/// The room a window has on `display` (the primary one if None), in screen points: clear of
+/// the menu bar and the Dock where the system says where they are, otherwise the whole
+/// display less room for a panel or taskbar.
+pub fn usable_size(
+    display: Option<gpui::DisplayId>,
+    cx: &gpui::App,
+) -> Option<gpui::Size<gpui::Pixels>> {
+    const PANEL: f32 = 48.;
+    let display = display
+        .and_then(|id| cx.find_display(id))
+        .or_else(|| cx.primary_display())?;
+    if let Some((_, _, w, h)) = u32::try_from(u64::from(display.id()))
+        .ok()
+        .and_then(platform::visible_area)
+    {
+        return Some(gpui::size(gpui::px(w as f32), gpui::px(h as f32)));
+    }
+    let whole = display.visible_bounds().size;
+    Some(gpui::size(
+        whole.width,
+        (whole.height - gpui::px(PANEL)).max(gpui::px(0.)),
+    ))
+}
+
+/// The display `window` is on. A pop-up placed by a window's bounds opens on that display:
+/// GPUI places a new window relative to the display it is given (the primary one if none),
+/// as it gives a window's bounds relative to its own.
+///
+/// Asked of AppKit where it can be, as the bounds are: GPUI learns that a window moved to
+/// another screen only a moment later, and bounds from the new screen read with the old
+/// one's display place a pop-up off where it belongs.
+pub fn display_of(window: &gpui::Window, cx: &gpui::App) -> Option<gpui::DisplayId> {
+    platform::screen_number_of(window)
+        .and_then(|number| {
+            cx.displays()
+                .into_iter()
+                .map(|display| display.id())
+                .find(|id| u64::from(*id) == u64::from(number))
+        })
+        .or_else(|| window.display(cx).map(|display| display.id()))
+}
+
+/// The display a point on the screen is on, given as AppKit gives it (from the bottom of
+/// the main screen). A pop-up moved to a point (`blur::move_to`) opens on that display
+/// first, so it is drawn at that display's scale. Asked of AppKit: GPUI's displays all
+/// say they start at 0, 0, so their bounds cannot tell.
+pub fn display_at(at: (f64, f64), cx: &gpui::App) -> Option<gpui::DisplayId> {
+    let number = platform::screen_number_at(at)?;
+    cx.displays()
+        .into_iter()
+        .map(|display| display.id())
+        .find(|id| u64::from(*id) == u64::from(number))
+}
+
+/// Opens a pop-up: a borderless, transparent window at `bounds` (on `display_id`, so it is
+/// drawn at that display's scale) that is never moved by hand, resized or minimized, with
+/// no AppKit shadow (each draws its own). Every pop-up opens through here.
+///
+/// With `attach`, it becomes a child of the window in front (the app's key window, else its
+/// main one, else Nimbra's main window as last drawn), at that window's level: it stays over that window only, moves with it, and
+/// goes behind other apps' windows with it, instead of floating over everything at the
+/// pop-up level. The notices pass `false`: they attach to the main window (`enter`).
+///
+/// A pop-up is never resized once open: one that needs another size is closed
+/// (`remove_popup`) and opened again. GPUI resizes a window later (`Window::resize`), and
+/// its record of the window's size can miss that, which leaves the content drawn at the
+/// old size in the new window.
+pub fn open<V: 'static + gpui::Render>(
+    cx: &mut gpui::App,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    display_id: Option<gpui::DisplayId>,
+    focus: bool,
+    attach: bool,
+    build: impl FnOnce(&mut gpui::Window, &mut gpui::App) -> gpui::Entity<V>,
+) -> anyhow::Result<gpui::WindowHandle<V>> {
+    cx.open_window_sync(
+        gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            kind: gpui::WindowKind::PopUp,
+            display_id,
+            focus,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        },
+        |window, cx| {
+            crate::blur::no_window_shadow(window);
+            platform::stay_on_its_desktop(window);
+            if attach {
+                platform::attach_to_front(window);
+            }
+            build(window, cx)
+        },
+    )
+}
+
+/// Closes a pop-up (with `close`) on a click anywhere outside it, leaving out the `margin`
+/// of transparent edge its window keeps around what it draws. Polled, because clicks on
+/// an email's web view or on another app never reach this app's handlers. The click that
+/// opened it may still be held down (a right-click opens a menu on the way down): only a
+/// press that starts after every button has been let go counts.
+pub fn close_on_outside_click<V: 'static>(
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<V>,
+    margin: f32,
+    close: impl Fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
+) {
+    cx.spawn_in(window, async move |this, cx| {
+        let mut armed = false;
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(30))
+                .await;
+            if !crate::blur::mouse_down() {
+                armed = true;
+            }
+            let open = this.update_in(cx, |this, window, cx| {
+                if armed && crate::blur::mouse_pressed_outside(window, f64::from(margin)) {
+                    close(this, window, cx);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !matches!(open, Ok(true)) {
+                break;
+            }
+        }
+    })
+    .detach();
+}
