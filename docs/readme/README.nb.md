@@ -1,0 +1,135 @@
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../.github/assets/icon-dark.png" />
+    <img src="../../.github/assets/icon-light.png" alt="Nimbra" width="128" height="128" />
+  </picture>
+
+  <h1>Nimbra</h1>
+
+  <p>
+    <a href="../../README.md">English</a> ·
+    <a href="README.es.md">Español</a> ·
+    <a href="README.de.md">Deutsch</a> ·
+    <a href="README.fr.md">Français</a> ·
+    <a href="README.pt-BR.md">Português (Brasil)</a> ·
+    <a href="README.ru.md">Русский</a> ·
+    <a href="README.ja.md">日本語</a> ·
+    <a href="README.zh-Hans.md">简体中文</a> ·
+    <strong>Norsk bokmål</strong> ·
+    <a href="README.md">Flere</a>
+  </p>
+
+  <p><strong>Lynrask e-post. Uten dødvekt.</strong></p>
+
+  <p>
+    En innebygd e-postklient for macOS, Windows og Linux, skrevet i Rust og tegnet på GPU-en med <a href="https://www.gpui.rs">GPUI</a>.<br />
+    Hver handling er én tast, e-posten din blir på datamaskinen din, og det er ingenting i den du ikke har bedt om.
+  </p>
+
+  <p>
+    <img src="https://img.shields.io/badge/macOS-13%2B-black?style=flat&logo=apple" alt="macOS 13 eller nyere" />
+    <img src="https://img.shields.io/badge/Windows-10%20%C2%B7%2011-0078d4?style=flat" alt="Windows 10 og 11" />
+    <img src="https://img.shields.io/badge/Linux-Ubuntu%2024.04%2B-e95420?style=flat&logo=linux&logoColor=white" alt="Linux: Ubuntu 24.04 eller nyere" />
+    <img src="https://img.shields.io/badge/Rust-2024-b7410e?style=flat&logo=rust" alt="Rust" />
+    <img src="https://img.shields.io/badge/UI-GPUI-8b7cff?style=flat" alt="GPUI" />
+    <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-MIT-3da639?style=flat" alt="MIT-lisens" /></a>
+    <a href="https://nimbra.me/discord"><img src="https://img.shields.io/badge/chat-Discord-5865F2?style=flat&logo=discord&logoColor=white" alt="Discord" /></a>
+  </p>
+
+  <p>
+    <a href="https://nimbra.me"><strong>nimbra.me</strong></a> ·
+    <a href="#features">Funksjoner</a> ·
+    <a href="#install">Installer</a> ·
+    <a href="#keys">Taster</a> ·
+    <a href="#privacy">Personvern</a> ·
+    <a href="../../docs/guide.md">Veiledning</a> ·
+    <a href="../../CONTRIBUTING.md">Bidra</a> ·
+    <a href="https://nimbra.me/discord">Discord</a>
+  </p>
+</div>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../.github/assets/showcase-dark.png" />
+    <img src="../../.github/assets/showcase-light.png" alt="Nimbras vindu: sidepanelet med delt innboks, postbokser og etiketter, trådlisten og en åpen e-post." width="100%" />
+  </picture>
+</p>
+
+<a id="features"></a>
+
+## Funksjoner
+
+- **Rask av natur.** Innebygd Rust tegnet på GPU-en, ingen Electron. Den åpner rett i e-posten din.
+- **Én tast for alt.** `E` ferdig, `H` slumre, `R` svar, `/` søk, og `⌘K` finner enhver handling.
+- **Alle kontoer i én innboks.** Gmail, Microsoft, IMAP og JMAP, med ett søk på tvers av alle.
+- **Delt innboks.** Gmails Primær, Oppdateringer, Kampanjer og Sosialt, hver med sitt eget antall.
+- **Slumre og påminnelser,** angre sending og send senere, på alle kontoer.
+- **E-posten din blir på datamaskinen din,** kryptert, og fungerer uten nett.
+- **Lyst og mørkt,** med e-poster som gjøres mørke så de passer.
+- **Snakker språket ditt,** det samme som systemet.
+
+[Alt den kan](../../docs/guide.md#features)
+
+## Kontoer
+
+| Konto | Slik kobler Nimbra til |
+| --- | --- |
+| Gmail, Google Workspace | IMAP og SMTP med et [app-passord](https://nimbra.me/help/app-passwords#gmail) mens Google gjennomgår Nimbra; kontoer som har logget på med Google tidligere, beholder Gmail-API-et |
+| Outlook.com, Hotmail, Microsoft 365 | IMAP og SMTP, pålogget med Microsoft (OAuth, XOAUTH2) |
+| Fastmail, Stalwart, alle JMAP-tjenere | JMAP, med et API-token eller passordet |
+| iCloud, Yahoo, Zoho, alle andre | IMAP og SMTP, med passordet eller et app-passord |
+
+Ny e-post kommer med en gang der tjeneren støtter det (IMAP IDLE, JMAP push), og bare det som er endret, hentes (CONDSTORE). Passord og pålogginger blir i systemets nøkkelring. Ikke støttet ennå: POP3, og Exchange-tjenere over EWS eller ActiveSync. Detaljene står i [Koble til e-posten din](../../docs/accounts.md).
+
+<a id="install"></a>
+
+## Installer
+
+- **Mac** (macOS 13+): [`Nimbra.dmg`](https://nimbra.me/download), eller `brew install --cask nimbra-mail/tap/nimbra`
+- **Windows** (10 og 11): [`Nimbra-Setup.exe`](https://github.com/nimbra-mail/desktop/releases/latest). Windows kan advare om en ukjent utgiver: velg **Mer informasjon** og deretter **Kjør likevel**.
+- **Linux** (Ubuntu 24.04+, Debian; x86_64 og arm64): `sudo apt install ./nimbra_<version>_<arch>.deb`
+
+Nimbra oppdaterer seg selv på alle tre. Den er i alfa: regn med noen skarpe kanter. [Koble til e-posten din](../../docs/accounts.md) dekker Gmail, Microsoft, IMAP og JMAP, [CHANGELOG.md](../../CHANGELOG.md) viser hva som er nytt, og [Utvikle Nimbra](../../docs/development.md) forklarer hvordan du bygger den selv.
+
+<a id="keys"></a>
+
+## Taster
+
+| Tast | Handling |
+| --- | --- |
+| `J` / `K` | Neste / forrige tråd |
+| `E` | Marker som ferdig |
+| `H` | Slumre |
+| `R` / `C` | Svar / ny melding |
+| `/` | Søk |
+| `⌘K` | Enhver handling, ved å skrive |
+| `?` | Alle snarveier |
+
+Alle taster kan endres i **Innstillinger › Snarveier**. Hele listen står i [docs/keys.md](../../docs/keys.md).
+
+<a id="privacy"></a>
+
+## Personvern
+
+- **Ingen Nimbra-tjener.** Nimbra snakker rett med e-posttjenerne dine.
+- **Kryptert lagret,** med pålogginger og nøkkelen i nøkkelringen (Legitimasjonsbehandling i Windows, påloggingsnøkkelringen på Linux).
+- **Låst e-post:** ingen skript, ingenting eksternt utenom bilder, og i lesevisningen bare bilder når du ber om det.
+- **Bare anonyme brukstall:** hvor mange datamaskiner som åpner Nimbra hver dag, med app- og systemversjon. Ingenting om deg eller e-posten din. Slå det av i **Innstillinger › Personvern og sikkerhet**; [`src/usage.rs`](../../src/usage.rs) er all koden.
+
+Alle detaljer, også telemetrihendelsen, står i [Personvern og sikkerhet](../../docs/privacy.md).
+
+## Dokumentasjon
+
+- [Bruke Nimbra](../../docs/guide.md): lese, organisere, slumre, blokkere, skrive
+- [Hurtigtaster](../../docs/keys.md)
+- [Koble til e-posten din](../../docs/accounts.md)
+- [Personvern og sikkerhet](../../docs/privacy.md)
+- [Utvikle Nimbra](../../docs/development.md) og [testing](../../docs/testing.md)
+
+## Bidra
+
+Feilrettinger er velkomne; for noe større, start en diskusjon først. [CONTRIBUTING.md](../../CONTRIBUTING.md) forklarer hvordan du kjører den og hvordan en god endring ser ut, og [Oversettelser](../../CONTRIBUTING.md#translations) hvordan du kan hjelpe til med å oversette. Funnet et sikkerhetsproblem? Rapporter det privat: se [SECURITY.md](../../SECURITY.md). Spørsmål eller ideer? Snakk med oss på [Discord](https://nimbra.me/discord).
+
+## Lisens
+
+[MIT](../../LICENSE)
