@@ -1,0 +1,139 @@
+[package]
+name = "nimbra"
+version = "0.1.53"
+edition = "2024"
+# GPUI 0.3 follows the latest stable Rust.
+rust-version = "1.100"
+
+[dependencies]
+# The mail engine, shared with the iOS app (github.com/nimbra-mail/core), pinned to a
+# release tag. To build against a local checkout in ../core instead, run
+# `scripts/local-core.sh on` (a gitignored Cargo patch; see docs/development.md).
+nimbra-core = { git = "https://github.com/nimbra-mail/core", rev = "972c91ae4df34c29b8156986e46ee1d41030f4c7" }
+anyhow = "1.0.105"
+base64 = "0.22"
+# With month and day names in each language Nimbra speaks, for dates off macOS (`when.rs`).
+chrono = { version = "0.4.45", features = ["unstable-locales"] }
+# The tree `scraper` parses into, to cut a reply's quoted history out of an email
+# (`src/quoted.rs`).
+ego-tree = "0.11"
+futures = "0.3"
+getrandom = "0.2"
+# Without the default `wayland` feature: on Linux GPUI draws through X11 (XWayland in a
+# Wayland session), where WebKitGTK can be embedded in its window (`src/webview/linux.rs`).
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit", "windows-manifest", "x11"] }
+# The platform GPUI runs on (`gpui_platform::application()` in `src/main.rs`). Shaders are
+# compiled when the app starts, so building needs no Metal toolchain.
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "runtime_shaders", "x11"] }
+# Already built for gpui (same version and formats): pictures are laid onto white once,
+# when they arrive (`pictures::on_white`), and an email's picture is read once, off the
+# main thread (`mail_views::picture`; TIFF on macOS).
+image = { version = "0.25", default-features = false, features = ["png", "tiff", "jpeg", "gif", "webp"] }
+# GPUI's log, printed with NIMBRA_LOG set (`src/logging.rs`).
+log = "0.4"
+# Translations (`src/i18n.rs`): Fluent messages from `locales/<id>/*.ftl`, the system's
+# preferred languages, and the locale ids both are named by.
+fluent-bundle = "0.16"
+sys-locale = "0.3"
+unic-langid = { version = "0.9", features = ["macros"] }
+raw-window-handle = "0.6"
+scraper = "0.29.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+unicode-segmentation = "1.13.3"
+ureq = { version = "2", features = ["json"] }
+url = "2.5.9"
+
+[dev-dependencies]
+# Reads the translations' syntax, to check every language's messages against English's.
+fluent-syntax = "0.12"
+# The same engine with its test helpers (temporary stores), for the app's own tests.
+nimbra-core = { git = "https://github.com/nimbra-mail/core", rev = "972c91ae4df34c29b8156986e46ee1d41030f4c7", features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The debug log takes stderr's place (`logging::keep_in_file`).
+libc = "0.2"
+objc = "0.2"
+block = "0.1"
+# Apple Contacts (`system_contacts_macos.rs`), at the versions wry and GPUI already use.
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace"] }
+objc2-contacts = { version = "0.3.2", default-features = false, features = ["std", "block2", "CNContact", "CNContactFetchRequest", "CNContactFormatter", "CNContactStore", "CNFetchRequest", "CNLabeledValue"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSBundle", "NSData", "NSError", "NSNotification", "NSObject", "NSOperation", "NSString", "NSThread", "NSURL"] }
+# The email views' shared configuration (`webview/macos.rs`), at the version wry uses.
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "WKWebViewConfiguration"] }
+
+# The same versions wry uses, for what it does not pass on (see `webview.rs`).
+[target.'cfg(target_os = "windows")'.dependencies]
+# `hold_main_thread_tasks` (Nimbra's patch, patches/gpui.patch), for the editor's WebView2.
+gpui_platform_windows = "0.3.0"
+webview2-com = "0.39"
+# Checks that an update is Nimbra's (src/update_windows.rs): verifying only.
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+windows = { version = "0.62", features = [
+  "Data_Xml_Dom",
+  "Foundation",
+  "UI_Notifications",
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_Audio",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Console",
+  "Win32_System_DataExchange",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+# The encrypted store's SQLCipher (in nimbra-core) takes its crypto from OpenSSL on
+# Windows, where there is no CommonCrypto. `vendored-openssl` builds OpenSSL with it (it
+# needs Perl and the MSVC tools, as on GitHub's Windows runners); without it, OPENSSL_DIR
+# says where an installed one is.
+libsqlite3-sys = { version = "0.40", optional = true }
+
+# What wry does not pass on for WebKitGTK (`src/webview/linux.rs`, `src/gtk_loop.rs`), at the
+# versions wry uses; and D-Bus for notifications, the unread badge and the desktop's settings.
+[target.'cfg(target_os = "linux")'.dependencies]
+cairo-rs = { version = "0.22", features = ["png"] }
+# Checks that the tarball's update is Nimbra's (src/update_linux.rs): verifying only.
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+gdkx11 = "0.19"
+gtk = "0.19"
+libc = "0.2"
+webkit2gtk = { version = "3", features = ["v2_38"] }
+x11-dl = "2.21"
+zbus = "5"
+
+# The Windows exe's icon and version details (build.rs), compiled with the Windows SDK's
+# resource compiler. Only used when building on Windows.
+[build-dependencies]
+winresource = "0.1"
+
+[features]
+vendored-openssl = ["libsqlite3-sys/bundled-sqlcipher-vendored-openssl"]
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+wry = "0.58"
+
+# GPUI 0.3.0 with Nimbra's patch (patches/gpui.patch says what it changes and why): the
+# crates it changes come from third_party/gpui, which is not in the repo:
+# `scripts/gpui-patch.sh sync` makes it from the published crates and the patch (run-dev.sh,
+# bundle-macos.sh and CI do this for you). Drop each once a GPUI release has its part.
+[patch.crates-io]
+gpui = { path = "third_party/gpui/gpui" }
+gpui_platform_apple = { path = "third_party/gpui/gpui_platform_apple" }
+gpui_platform_linux = { path = "third_party/gpui/gpui_platform_linux" }
+gpui_platform_macos = { path = "third_party/gpui/gpui_platform_macos" }
+gpui_platform_windows = { path = "third_party/gpui/gpui_platform_windows" }
+gpui_renderer_d3d11 = { path = "third_party/gpui/gpui_renderer_d3d11" }
+# imap-proto 0.16.7 with the NIL transfer encoding iCloud sends accepted and the PREVIEW
+# fetch attribute (RFC 8970) read, from nimbra-core (its vendor/imap-proto/NIMBRA.md). Keep
+# its tag on nimbra-core's. Drop it once the imap crate uses an imap-proto that does both.
+imap-proto = { git = "https://github.com/nimbra-mail/core", rev = "fe0a8a4e3c3140470e73120d208ce3e48cbae8ff" }
